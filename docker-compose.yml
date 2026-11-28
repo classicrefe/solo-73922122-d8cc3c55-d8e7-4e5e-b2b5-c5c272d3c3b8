@@ -1,0 +1,7 @@
+services:
+  blink:
+    build: .
+    image: plate-blink-comparator
+    ports:
+      - "8080:80"
+    restart: unless-stopped

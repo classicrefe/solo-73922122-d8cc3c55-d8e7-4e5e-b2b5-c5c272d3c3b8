@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>天文底片闪视比对</title>
+  </head>
+  <body>
+    <header>
+      <h1>天文底片闪视比对</h1>
+      <div class="toolbar">
+        <label class="file-label">底片 A <input type="file" id="fileA" accept="image/png,.png" /></label>
+        <label class="file-label">底片 B <input type="file" id="fileB" accept="image/png,.png" /></label>
+        <button id="btnLoad">载入所选两片</button>
+        <button id="btnSample">载入样片</button>
+        <span class="sep"></span>
+        <label>偏移 dx <input type="number" id="dx" step="1" value="0" /></label>
+        <label>dy <input type="number" id="dy" step="1" value="0" /></label>
+        <span class="sep"></span>
+        <button id="btnBlink">暂停闪视</button>
+        <button id="btnShowA" title="暂停闪烁、只看 A">只看 A</button>
+        <button id="btnShowB" title="暂停闪烁、只看 B">只看 B</button>
+        <label>间隔 <input type="number" id="blinkMs" min="100" max="5000" step="50" value="600" /> ms</label>
+        <span class="sep"></span>
+        <button id="btnZoomOut">−</button>
+        <span id="zoomLabel">100%</span>
+        <button id="btnZoomIn">＋</button>
+        <button id="btnFit">适配视图</button>
+        <span class="sep"></span>
+        <button id="btnClearMarks">清空标记</button>
+      </div>
+      <div id="plateNames" class="plate-names"></div>
+    </header>
+    <main>
+      <div class="canvas-wrap">
+        <canvas id="view" tabindex="0"></canvas>
+        <div id="frameBadge" class="badge">—</div>
+      </div>
+      <aside>
+        <div id="status" class="status">就绪。</div>
+        <div id="readout" class="readout">光标：—</div>
+        <h2>标记（原片像素坐标，可回原片复查）<span id="markCount">0</span></h2>
+        <table class="marks">
+          <thead>
+            <tr><th>#</th><th>底片</th><th>x</th><th>y</th><th>宽</th><th>高</th><th>可见</th><th>操作</th></tr>
+          </thead>
+          <tbody id="marksBody"></tbody>
+        </table>
+        <details class="help">
+          <summary>操作说明</summary>
+          <ul>
+            <li>左键拖框：圈记亮斑。拖框过程中闪视照常进行；松手后按<b>起拖那一刻</b>看到的底片与视野，记录该框在<b>原片</b>上的整数像素坐标和大小。</li>
+            <li>平移：中键 / 右键拖动，或按住空格 + 左键拖动；滚轮缩放（缩放、平移两图共用）。</li>
+            <li>偏移 dx / dy：底片 B 相对 A 的整数像素偏移。改动后标记按原片坐标自动重画，超出重叠区的部分被隐藏，但原坐标仍可在表中查看。</li>
+            <li>只在两图重叠区域内交替显示；重叠区外为背景色。</li>
+            <li>读新片期间旧片仍可标记；两张都读好且拖框结束后才切换，切换后清空旧标记；读取失败则保留旧片与标记。</li>
+            <li>样片：B 相对 A 的偏移约为 dx=13, dy=-8，填入即可对齐。</li>
+          </ul>
+        </details>
+      </aside>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
