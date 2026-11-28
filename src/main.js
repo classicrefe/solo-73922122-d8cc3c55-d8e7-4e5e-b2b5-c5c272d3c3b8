@@ -39,6 +39,7 @@ const plateNamesEl = $('plateNames');
 // ---------- 状态 ----------
 const state = {
   imgA: null, imgB: null,       // ImageBitmap
+  srcA: null, srcB: null,       // 当前片组的来源描述（{kind:'file'|'sample', side, file|blob}）
   nameA: '', nameB: '',
   dx: 0, dy: 0,                 // B 相对 A 的整数像素偏移
   scale: 1, viewX: 0, viewY: 0, // 共用缩放与平移（A 坐标系）
@@ -57,6 +58,172 @@ const state = {
 let loadToken = 0;        // 只应用“最后选的一对”
 let pendingPair = null;   // 已就绪、等待拖框结束后切换的新片
 let blinkTimer = null;
+
+// ---------- 后台位图资源池 ----------
+// 规则：
+// - 当前片组（state.imgA/imgB）单独计数，不占后台名额；它们被新请求复用时留在原位。
+// - 后台“占名额”的底片合计最多 2 张（BG_LIMIT）：正在解码的、已解码未释放的，
+//   以及等待拖框结束才能换上的底片都计入；样片走同一条管线，同样受限。
+// - 名额已满时新到的底片在 decodeQueue 中排队（尚未开始解码、不持有位图、不占名额），
+//   有名额空出后自动入池开解；因此 bgPool.length 结构性地不会超过 2。
+// - 当前片组或仍有效的换片请求需要的位图一律保留；一旦失去用途立即释放，
+//   读取失败的位图同样释放。
+const BG_LIMIT = 2;
+const bgPool = [];        // 占名额的后台条目（decoding/ready）；当前片组位图不进池
+const decodeQueue = [];   // 排队等待名额的条目（queued，不占名额、不计入后台张数）
+const bmpIds = new WeakMap();
+let bmpSeq = 0;
+const metrics = { decodeStarted: 0, decodeAborted: 0, decodeFailed: 0, bgPeak: 0 };
+
+function bmpId(bmp) {
+  if (!bmp) return null;
+  let id = bmpIds.get(bmp);
+  if (!id) { id = ++bmpSeq; bmpIds.set(bmp, id); }
+  return id;
+}
+
+/**
+ * 两个底片来源是否同一个文件。
+ * - 内置样片：同侧即同片（固定资源，每次下载只换 Blob 实例）。
+ * - 用户文件：File 引用相同（未改动的文件框保留同一对象）即同片；
+ *   重新经选择器选同一文件会得到新 File 实例，再用 name/size/lastModified 兜底。
+ */
+function sameSource(s1, s2) {
+  if (!s1 || !s2 || s1.kind !== s2.kind || s1.side !== s2.side) return false;
+  if (s1.kind === 'sample') return true;
+  const f1 = s1.file;
+  const f2 = s2.file;
+  if (f1 === f2) return true;
+  return f1.name === f2.name && f1.size === f2.size && f1.lastModified === f2.lastModified;
+}
+
+/** 后台条目计数（解码中/排队/已就绪，含等待拖框结束才能换上的底片）。 */
+function bgCount() { return bgPool.length; }
+
+function noteBgPeak() {
+  if (bgPool.length > metrics.bgPeak) {
+    metrics.bgPeak = bgPool.length;
+    if (bgPool.length > BG_LIMIT) {
+      metrics.violations = (metrics.violations || 0) + 1;
+      metrics.lastViolation = `后台底片 ${bgPool.length} 张超过上限 ${BG_LIMIT}`;
+    }
+  }
+}
+
+/**
+ * 失去用途的后台条目立即清理：占用名额的从池中移除并关闭/中止，排队的从队列移除。
+ * 当前片组正在使用的位图不在池中，不会被这里关闭。
+ * 排队条目被取消时不 reject——它的 promise 只可能被“已失效的旧请求”等待，
+ * 让其永不结算即可；若 reject 会经 Promise.all 误触发最新请求的失败分支。
+ */
+function pruneEntry(en) {
+  const i = bgPool.indexOf(en);
+  if (i >= 0) bgPool.splice(i, 1);
+  const qi = decodeQueue.indexOf(en);
+  if (qi >= 0) decodeQueue.splice(qi, 1);
+  if (en.state === 'ready') {
+    closeBmp(en.bmp);
+  } else if (en.state === 'decoding' && en.abort) {
+    try { en.abort.abort(); } catch { /* 忽略 */ }
+  } else if (en.state === 'queued') {
+    en.state = 'cancelled'; // 从未开始解码、不持有位图；promise 故意不结算
+  }
+}
+
+/**
+ * 清理不再被有效换片请求引用、也不是等待中片组的后台条目（含占用名额者与排队者）。
+ * keep：当前请求正在持有的条目（复用认领或新建的都算），一律保留。
+ */
+function pruneRefs(token, keep = []) {
+  for (const en of [...bgPool, ...decodeQueue]) {
+    const heldByPending = !!pendingPair && pendingPair.entries.includes(en);
+    if (keep.includes(en) || heldByPending) continue;
+    if (en.refToken !== token) pruneEntry(en);
+  }
+}
+
+/** 把排队中的条目按后台名额上限（2）移入池中并开始解码。 */
+function pumpDecodeQueue() {
+  while (decodeQueue.length && bgPool.length < BG_LIMIT) {
+    const en = decodeQueue.shift();
+    if (en.state !== 'queued') continue;
+    if (en.refToken !== loadToken && !(pendingPair && pendingPair.entries.includes(en))) {
+      pruneEntry(en);
+      continue;
+    }
+    bgPool.push(en); // 入池即占名额，此后 bgPool.length 永远不超过 BG_LIMIT
+    noteBgPeak();
+    startDecode(en);
+  }
+}
+
+function startDecode(en) {
+  en.state = 'decoding';
+  en.abort = new AbortController();
+  metrics.decodeStarted += 1;
+  createImageBitmap(en.blob, { signal: en.abort.signal }).then(
+    (bmp) => {
+      if (en.refToken !== loadToken && !(pendingPair && pendingPair.entries.includes(en))) {
+        closeBmp(bmp); // 解码期间已失去用途
+        pruneEntry(en);
+        pumpDecodeQueue();
+        return;
+      }
+      if (!bmp.width || !bmp.height) {
+        closeBmp(bmp);
+        metrics.decodeFailed += 1;
+        en.state = 'failed';
+        en.error = `「${en.label}」尺寸无效`;
+        en.reject(new Error(en.error));
+        pruneEntry(en);
+        pumpDecodeQueue();
+        return;
+      }
+      en.bmp = bmp;
+      en.state = 'ready';
+      en.resolve(en);
+      noteBgPeak();
+    },
+    (err) => {
+      const aborted = err && (err.name === 'AbortError' || err.code === 20);
+      if (aborted) metrics.decodeAborted += 1;
+      else metrics.decodeFailed += 1;
+      en.state = 'failed';
+      en.error = aborted ? '已取消' : `「${en.label}」解码失败（文件损坏或不是有效的 PNG）`;
+      pruneEntry(en);
+      pumpDecodeQueue();
+      if (!aborted) en.reject(new Error(en.error));
+    },
+  );
+}
+
+/**
+ * 新建一个后台底片条目。
+ * 名额未满：入池（占名额）立即解码；已满：进入独立队列等待，不占名额、不计入后台张数，
+ * 待其它条目释放名额后由 pumpDecodeQueue 自动移入开解。
+ */
+function createEntry(source, label, token) {
+  const en = {
+    source, label, refToken: token,
+    state: 'queued', blob: source.kind === 'file' ? source.file : source.blob,
+    abort: null, bmp: null, resolve: null, reject: null,
+  };
+  en.promise = new Promise((resolve, reject) => { en.resolve = resolve; en.reject = reject; });
+  if (bgPool.length < BG_LIMIT) {
+    bgPool.push(en);
+    noteBgPeak();
+    startDecode(en);
+  } else {
+    decodeQueue.push(en); // 排队不占名额
+  }
+  return en;
+}
+
+/** 在后台池或排队队列中找可复用的同来源底片（正在解码/排队/就绪的都可直接接续）。 */
+function findPoolEntry(source) {
+  const hit = (en) => en.state !== 'failed' && en.state !== 'cancelled' && sameSource(en.source, source);
+  return bgPool.find(hit) || decodeQueue.find(hit) || null;
+}
 
 // ---------- 工具 ----------
 function setStatus(msg, isError = false) {
@@ -112,34 +279,82 @@ function restartBlink() {
 restartBlink();
 
 // ---------- 读片 / 换片 ----------
-async function decodePng(blob, name) {
+/** 校验 PNG 类型；真正的解码由资源池统一调度（便于中止与计数）。 */
+function assertPng(blob, name) {
   const okType = blob.type === 'image/png' || /\.png$/i.test(name);
   if (!okType) throw new Error(`「${name}」不是 PNG 文件`);
-  let bmp;
-  try {
-    bmp = await createImageBitmap(blob);
-  } catch {
-    throw new Error(`「${name}」解码失败（文件损坏或不是有效的 PNG）`);
-  }
-  if (!bmp.width || !bmp.height) throw new Error(`「${name}」尺寸无效`);
-  return bmp;
 }
 
-/** 开始读取一对新片。读取期间旧片与标记保持可用。 */
-function beginLoad(blobA, blobB, labelA, labelB) {
+/**
+ * 开始读取一对新片。读取期间旧片与标记保持可用。
+ * 只改一个文件框时，另一张若正在解码、已读好待换或正参与闪视，直接复用，不再解码。
+ */
+function beginLoad(srcA, srcB, labelA, labelB) {
   const token = ++loadToken; // 使此前在途的读取全部失效：只换到最后选的一对
   setStatus(`读取中：${labelA} 与 ${labelB} …（期间可继续在旧片上标记）`);
-  Promise.all([decodePng(blobA, labelA), decodePng(blobB, labelB)]).then(
-    ([bmpA, bmpB]) => {
-      if (token !== loadToken) { closeBmp(bmpA); closeBmp(bmpB); return; }
-      pendingPair = { token, bmpA, bmpB, labelA, labelB };
+
+  // 先按新 token 建立本请求对两张底片的引用（复用现有条目或新建解码），
+  // 再清理旧 token——避免把即将复用的后台底片误释放。
+  let slots;
+  try {
+    slots = [
+      resolveSlot('A', srcA, labelA, token),
+      resolveSlot('B', srcB, labelB, token),
+    ];
+  } catch (err) {
+    // 同步校验失败也要释放旧 token 遗留的后台底片（本请求未成功建立任何持有）
+    pruneRefs(token);
+    pumpDecodeQueue();
+    setStatus(`读取失败：${err.message}。已保留旧片与标记。`, true);
+    return;
+  }
+  const keep = slots.map((s) => s.entry).filter(Boolean);
+  pruneRefs(token, keep); // 只释放本请求不再持有的旧后台底片
+  pumpDecodeQueue();
+
+  Promise.all(slots.map((s) => s.promise)).then(
+    (entries) => {
+      if (token !== loadToken) return; // 已被更新的请求取代；条目清理由 pruneRefs 负责
+      pendingPair = {
+        token,
+        entries,
+        bmpA: entries[0] ? entries[0].bmp : state.imgA,
+        bmpB: entries[1] ? entries[1].bmp : state.imgB,
+        labelA, labelB,
+      };
       tryApplyPending();
     },
     (err) => {
       if (token !== loadToken) return;
+      // 失败一侧的条目已从池中移除；释放另一侧仍由本请求独占、但不再需要的后台底片
+      pruneRefs(token);
+      pumpDecodeQueue();
       setStatus(`读取失败：${err.message}。已保留旧片与标记。`, true);
     },
   );
+}
+
+/** 为一个片位解析底片来源：当前片组 > 后台池（解码中/已就绪）> 新建解码。 */
+function resolveSlot(side, source, label, token) {
+  assertPng(source.kind === 'file' ? source.file : source.blob, label);
+
+  // 1) 正参与闪视的当前片组：同文件直接复用，位图原地保留、不进后台池
+  const curBmp = side === 'A' ? state.imgA : state.imgB;
+  const curSrc = side === 'A' ? state.srcA : state.srcB;
+  if (curBmp && curSrc && sameSource(curSrc, source)) {
+    return { side, reused: true, promise: Promise.resolve(null), entry: null };
+  }
+
+  // 2) 后台池中同来源底片：还在解码就接续等待，已读好待换就直接拿
+  const pooled = findPoolEntry(source);
+  if (pooled) {
+    pooled.refToken = token;
+    return { side, reused: true, promise: pooled.promise.then(() => pooled), entry: pooled };
+  }
+
+  // 3) 没有可复用底片：新建解码（受后台两张上限约束，必要时排队）
+  const en = createEntry(source, label, token);
+  return { side, reused: false, promise: en.promise.then(() => en), entry: en };
 }
 
 /** 两张都读好且当前没有拖框时才切换。 */
@@ -151,13 +366,42 @@ function tryApplyPending() {
   }
   const p = pendingPair;
   pendingPair = null;
-  if (p.token !== loadToken) { closeBmp(p.bmpA); closeBmp(p.bmpB); return; }
-  closeBmp(state.imgA);
-  closeBmp(state.imgB);
-  state.imgA = p.bmpA;
-  state.imgB = p.bmpB;
+  if (p.token !== loadToken) {
+    // 等待拖框期间被更新的请求取代：只释放“旧 token 自己”的条目。
+    // 绝不能按 refToken !== oldToken 清理，否则会误删属于当前 loadToken 的排队/在途底片。
+    for (const en of [...bgPool, ...decodeQueue]) {
+      if (en.refToken === p.token && !(pendingPair && pendingPair.entries.includes(en))) {
+        pruneEntry(en);
+      }
+    }
+    pumpDecodeQueue();
+    return;
+  }
+
+  // 等待拖框结束才能换上的底片此前一直在后台池计数；应用时移出池。
+  // 被复用的当前位图不在池中，移除操作天然跳过它，不会被误关。
+  for (const en of p.entries) {
+    if (en) {
+      const i = bgPool.indexOf(en);
+      if (i >= 0) bgPool.splice(i, 1);
+    }
+  }
+  pumpDecodeQueue(); // 腾出名额，排队中的解码可以开始
+
+  const nextA = p.bmpA;
+  const nextB = p.bmpB;
+  const oldA = state.imgA;
+  const oldB = state.imgB;
+  state.imgA = nextA;
+  state.imgB = nextB;
+  state.srcA = p.entries[0] ? p.entries[0].source : state.srcA;
+  state.srcB = p.entries[1] ? p.entries[1].source : state.srcB;
   state.nameA = p.labelA;
   state.nameB = p.labelB;
+  // 换上线后再释放被顶替的旧位图（复用的位图与新位图是同一对象，不会关到自己）
+  if (oldA && oldA !== nextA && oldA !== nextB) closeBmp(oldA);
+  if (oldB && oldB !== nextA && oldB !== nextB) closeBmp(oldB);
+
   state.dx = 0;
   state.dy = 0;
   dxInput.value = '0';
@@ -178,11 +422,15 @@ btnLoad.addEventListener('click', () => {
     setStatus('请先在「底片 A」「底片 B」中各选一张 PNG，再点载入。', true);
     return;
   }
-  beginLoad(fa, fb, fa.name, fb.name);
+  beginLoad(
+    { kind: 'file', side: 'A', file: fa },
+    { kind: 'file', side: 'B', file: fb },
+    fa.name, fb.name,
+  );
 });
 
 btnSample.addEventListener('click', async () => {
-  const token = ++loadToken; // 占位：使在途读取失效
+  const token = loadToken; // 占位记录；下载完成后 beginLoad 统一发新 token 作废旧请求
   setStatus('下载样片中…');
   try {
     const [ra, rb] = await Promise.all([
@@ -192,12 +440,41 @@ btnSample.addEventListener('click', async () => {
     if (!ra.ok || !rb.ok) throw new Error('样片下载失败（HTTP 错误）');
     const [ba, bb] = await Promise.all([ra.blob(), rb.blob()]);
     if (token !== loadToken) return;
-    beginLoad(ba, bb, '样片A.png', '样片B.png');
+    beginLoad(
+      { kind: 'sample', side: 'A', blob: ba },
+      { kind: 'sample', side: 'B', blob: bb },
+      '样片A.png', '样片B.png',
+    );
   } catch (err) {
     if (token !== loadToken) return;
     setStatus(`样片读取失败：${err.message}。已保留旧片与标记。`, true);
   }
 });
+
+// 自测/核对用：暴露后台资源池与解码计数（不影响页面功能；用 getter 便于跨 E2E 序列化取值）
+window.__blinkDebug = {
+  metrics,
+  get bgPool() {
+    return bgPool.map((en) => ({
+      state: en.state, side: en.source.side, label: en.label,
+      bmpId: bmpId(en.bmp), queued: decodeQueue.includes(en),
+    }));
+  },
+  get bgCount() { return bgPool.length; }, // 占名额的后台张数（结构性 ≤ BG_LIMIT）
+  get queuedCount() { return decodeQueue.length; }, // 排队等待、尚未占名额的张数
+  get queuePool() {
+    return decodeQueue.map((en) => ({ state: en.state, side: en.source.side, label: en.label }));
+  },
+  get currentIds() { return { A: bmpId(state.imgA), B: bmpId(state.imgB) }; },
+  get currentSources() {
+    return {
+      A: state.srcA ? (state.srcA.kind === 'sample' ? 'sample:A' : state.srcA.file.name) : null,
+      B: state.srcB ? (state.srcB.kind === 'sample' ? 'sample:B' : state.srcB.file.name) : null,
+    };
+  },
+  get pending() { return !!pendingPair; },
+  BG_LIMIT,
+};
 
 // ---------- 偏移 ----------
 function onOffsetChange() {
